@@ -87,15 +87,25 @@ def draw_hud_overlay(
     cv2.addWeighted(overlay, 0.72, annotated, 0.28, 0, annotated)
     cv2.rectangle(annotated, (0, 0), (8, bar_h), bgr_color, -1)
 
-    font_scale = max(0.42, min(0.7, w / 1400.0))
+    font_scale = max(0.32, min(0.7, w / 1400.0))
     thickness = 2 if w >= 720 else 1
-    hud_left = f"{label}  |  UAVs: {drone_count}"
-    hud_right = f"{latency_ms:.1f} ms | {eff_fps:.1f} FPS"
+    hud_left = f"{label} | UAVs: {drone_count}"
+    hud_right = f"{latency_ms:.1f}ms | {eff_fps:.1f}FPS"
+
+    # Shrink font cleanly if frame is narrow/portrait so HUD never clips
+    while font_scale > 0.28:
+        (lw, _), _ = cv2.getTextSize(hud_left, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+        (rw, _), _ = cv2.getTextSize(hud_right, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+        if lw + rw + 42 <= w:
+            break
+        font_scale -= 0.04
+        if font_scale < 0.45:
+            thickness = 1
 
     cv2.putText(
         annotated,
         hud_left,
-        (16, int(bar_h * 0.68)),
+        (14, int(bar_h * 0.68)),
         cv2.FONT_HERSHEY_SIMPLEX,
         font_scale,
         (255, 255, 255),
@@ -106,7 +116,7 @@ def draw_hud_overlay(
     cv2.putText(
         annotated,
         hud_right,
-        (max(16, w - rw - 14), int(bar_h * 0.68)),
+        (max(14, w - rw - 12), int(bar_h * 0.68)),
         cv2.FONT_HERSHEY_SIMPLEX,
         font_scale,
         (203, 213, 225),
@@ -162,17 +172,16 @@ def letterbox(
     return padded, ratio, (dw, dh)
 
 
-def detect_drones(
+def _infer_single_crop(
     session: ort.InferenceSession,
     input_name: str,
     img_size: int,
-    frame_bgr: np.ndarray,
+    crop_bgr: np.ndarray,
     conf_thresh: float,
-    iou_thresh: float,
-) -> tuple[sv.Detections, float]:
-    """Run ONNX inference + NMS on a single BGR frame and return (Detections, latency_ms)."""
-    orig_h, orig_w = frame_bgr.shape[:2]
-    padded, ratio, (pad_w, pad_h) = letterbox(frame_bgr, img_size)
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Run raw ONNX inference on one BGR image/crop and return (xyxy, scores, latency_ms)."""
+    orig_h, orig_w = crop_bgr.shape[:2]
+    padded, ratio, (pad_w, pad_h) = letterbox(crop_bgr, img_size)
     rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
     blob = np.transpose(rgb.astype(np.float32) / 255.0, (2, 0, 1))[None, ...]
 
@@ -182,50 +191,129 @@ def detect_drones(
 
     preds = np.squeeze(outputs[0])
     if preds.ndim != 2:
-        return sv.Detections.empty(), latency_ms
+        return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), latency_ms
 
-    # Handle [4+nc, N] vs [N, 4+nc]
     if preds.shape[0] < preds.shape[1]:
         preds = preds.T
-
     if preds.shape[1] < 5:
-        return sv.Detections.empty(), latency_ms
+        return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), latency_ms
 
     scores = np.max(preds[:, 4:], axis=1)
     mask = scores >= conf_thresh
     if not np.any(mask):
-        return sv.Detections.empty(), latency_ms
+        return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), latency_ms
 
     preds = preds[mask]
-    scores = scores[mask]
+    scores = scores[mask].astype(np.float32)
 
     cx, cy, bw, bh = preds[:, 0], preds[:, 1], preds[:, 2], preds[:, 3]
     x1 = np.clip((cx - bw / 2.0 - pad_w) / ratio, 0.0, float(orig_w))
     y1 = np.clip((cy - bh / 2.0 - pad_h) / ratio, 0.0, float(orig_h))
     x2 = np.clip((cx + bw / 2.0 - pad_w) / ratio, 0.0, float(orig_w))
     y2 = np.clip((cy + bh / 2.0 - pad_h) / ratio, 0.0, float(orig_h))
+    xyxy = np.column_stack([x1, y1, x2, y2]).astype(np.float32)
+    return xyxy, scores, latency_ms
 
-    nms_boxes = np.column_stack([x1, y1, np.maximum(1.0, x2 - x1), np.maximum(1.0, y2 - y1)]).tolist()
-    indices = cv2.dnn.NMSBoxes(nms_boxes, scores.tolist(), conf_thresh, iou_thresh)
+
+def detect_drones(
+    session: ort.InferenceSession,
+    input_name: str,
+    img_size: int,
+    frame_bgr: np.ndarray,
+    conf_thresh: float,
+    iou_thresh: float,
+    tiled_scan: bool = False,
+) -> tuple[sv.Detections, float]:
+    """Run ONNX inference (+ optional 2x2 tiled high-recall scan) and NMS."""
+    all_boxes, all_scores, total_lat_ms = [], [], 0.0
+
+    boxes, scores, lat_ms = _infer_single_crop(
+        session, input_name, img_size, frame_bgr, conf_thresh
+    )
+    total_lat_ms += lat_ms
+    if len(boxes) > 0:
+        all_boxes.append(boxes)
+        all_scores.append(scores)
+
+    if tiled_scan:
+        h, w = frame_bgr.shape[:2]
+        overlap = 0.15
+        mid_x, mid_y = w // 2, h // 2
+        pad_x, pad_y = int(w * overlap), int(h * overlap)
+        tile_coords = [
+            (0, 0, min(w, mid_x + pad_x), min(h, mid_y + pad_y)),
+            (max(0, mid_x - pad_x), 0, w, min(h, mid_y + pad_y)),
+            (0, max(0, mid_y - pad_y), min(w, mid_x + pad_x), h),
+            (max(0, mid_x - pad_x), max(0, mid_y - pad_y), w, h),
+        ]
+        for tx1, ty1, tx2, ty2 in tile_coords:
+            crop = frame_bgr[ty1:ty2, tx1:tx2]
+            if crop.size == 0:
+                continue
+            t_boxes, t_scores, t_lat = _infer_single_crop(
+                session, input_name, img_size, crop, conf_thresh
+            )
+            total_lat_ms += t_lat
+            if len(t_boxes) > 0:
+                t_boxes[:, [0, 2]] += float(tx1)
+                t_boxes[:, [1, 3]] += float(ty1)
+                all_boxes.append(t_boxes)
+                all_scores.append(t_scores)
+
+    if not all_boxes:
+        return sv.Detections.empty(), total_lat_ms
+
+    merged_xyxy = np.vstack(all_boxes)
+    merged_scores = np.concatenate(all_scores)
+    nms_boxes = np.column_stack([
+        merged_xyxy[:, 0],
+        merged_xyxy[:, 1],
+        np.maximum(1.0, merged_xyxy[:, 2] - merged_xyxy[:, 0]),
+        np.maximum(1.0, merged_xyxy[:, 3] - merged_xyxy[:, 1]),
+    ]).tolist()
+
+    indices = cv2.dnn.NMSBoxes(nms_boxes, merged_scores.tolist(), conf_thresh, iou_thresh)
     if len(indices) == 0:
-        return sv.Detections.empty(), latency_ms
+        return sv.Detections.empty(), total_lat_ms
 
     keep = np.array(indices).flatten().tolist()
-    xyxy = np.column_stack([x1[keep], y1[keep], x2[keep], y2[keep]]).astype(np.float32)
-    confs = scores[keep].astype(np.float32)
-    class_ids = np.zeros(len(keep), dtype=int)
-    return sv.Detections(xyxy=xyxy, confidence=confs, class_id=class_ids), latency_ms
+    return (
+        sv.Detections(
+            xyxy=merged_xyxy[keep].astype(np.float32),
+            confidence=merged_scores[keep].astype(np.float32),
+            class_id=np.zeros(len(keep), dtype=int),
+        ),
+        total_lat_ms,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Tracking & Annotation Helpers
 # ---------------------------------------------------------------------------
-def create_bytetrack(frame_rate: int = 30):
-    """Create a ByteTrack instance compatible with installed trackers/supervision."""
+def create_bytetrack(frame_rate: int = 30, conf_thresh: float = 0.25):
+    """Create a ByteTrack instance whose activation threshold tracks the UI slider."""
+    act_thresh = max(0.10, float(conf_thresh))
     if HAS_TRACKERS_LIB:
         for kwargs in (
-            {"frame_rate": frame_rate, "minimum_consecutive_frames": 1},
-            {"frame_rate": frame_rate},
+            {
+                "track_activation_threshold": act_thresh,
+                "high_conf_det_threshold": act_thresh,
+                "minimum_iou_threshold": 0.1,
+                "lost_track_buffer": 30,
+                "minimum_consecutive_frames": 1,
+                "frame_rate": frame_rate,
+            },
+            {
+                "track_activation_threshold": act_thresh,
+                "high_conf_det_threshold": act_thresh,
+                "minimum_iou_threshold": 0.1,
+                "lost_track_buffer": 30,
+                "frame_rate": frame_rate,
+            },
+            {
+                "track_activation_threshold": act_thresh,
+                "lost_track_buffer": 30,
+            },
             {},
         ):
             try:
@@ -234,7 +322,14 @@ def create_bytetrack(frame_rate: int = 30):
                 continue
 
     for kwargs in (
-        {"frame_rate": frame_rate, "minimum_consecutive_frames": 1},
+        {
+            "track_activation_threshold": act_thresh,
+            "lost_track_buffer": 30,
+            "minimum_matching_threshold": 0.7,
+            "minimum_consecutive_frames": 1,
+            "frame_rate": frame_rate,
+        },
+        {"track_activation_threshold": act_thresh, "frame_rate": frame_rate},
         {"frame_rate": frame_rate},
         {},
     ):
@@ -248,9 +343,15 @@ def create_bytetrack(frame_rate: int = 30):
 
 def update_bytetrack(tracker_pair, detections: sv.Detections) -> sv.Detections:
     kind, tracker = tracker_pair
-    if kind == "trackers":
-        return tracker.update(detections=detections)
-    return tracker.update_with_detections(detections)
+    tracked = (
+        tracker.update(detections=detections)
+        if kind == "trackers"
+        else tracker.update_with_detections(detections)
+    )
+    if len(tracked) > 0 and tracked.tracker_id is not None:
+        valid_mask = tracked.tracker_id >= 0
+        tracked = tracked[valid_mask]
+    return tracked
 
 
 def build_annotators():
@@ -458,8 +559,9 @@ def process_video_stream(
     frame_ph,
     telemetry_phs: dict,
     model_mb: float,
-) -> tuple[Path, int, float, float, list[dict]]:
-    """Process an uploaded/demo video with ByteTrack and return output path + metrics."""
+    tiled_scan: bool = False,
+) -> tuple[bytes, int, float, float, list[dict], np.ndarray | None, list[dict]]:
+    """Process an uploaded/demo video with ByteTrack and return video bytes + visual telemetry."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError("Could not open video file.")
@@ -482,7 +584,11 @@ def process_video_stream(
         (width, height),
     )
 
-    tracker_pair = create_bytetrack(frame_rate=max(1, int(round(out_fps))))
+    tracker_pair = create_bytetrack(
+        frame_rate=max(1, int(round(out_fps))),
+        conf_thresh=conf_thresh,
+    )
+    det_floor = max(0.10, conf_thresh * 0.6)
     box_ann, lbl_ann, trace_ann = build_annotators()
 
     latencies: list[float] = []
@@ -493,6 +599,8 @@ def process_video_stream(
 
     frame_idx = 0
     processed_count = 0
+    peak_frame_rgb = None
+    timeline_rows: list[dict] = []
 
     try:
         while True:
@@ -505,7 +613,13 @@ def process_video_stream(
                 continue
 
             detections, lat_ms = detect_drones(
-                session, input_name, img_size, frame, conf_thresh, iou_thresh
+                session,
+                input_name,
+                img_size,
+                frame,
+                det_floor,
+                iou_thresh,
+                tiled_scan=tiled_scan,
             )
             tracked = update_bytetrack(tracker_pair, detections)
             annotated, id_strings = annotate_tracked_frame(
@@ -513,7 +627,6 @@ def process_video_stream(
             )
 
             drone_count = len(tracked)
-            peak_swarm = max(peak_swarm, drone_count)
             latencies.append(lat_ms)
             avg_lat = float(np.mean(latencies))
             eff_fps = 1000.0 / avg_lat if avg_lat > 0 else 0.0
@@ -521,15 +634,28 @@ def process_video_stream(
             annotated = draw_hud_overlay(annotated, drone_count, lat_ms, eff_fps)
             writer.write(annotated)
 
+            annotated_rgb = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
+            if peak_frame_rgb is None or drone_count > peak_swarm:
+                peak_frame_rgb = annotated_rgb.copy()
+            peak_swarm = max(peak_swarm, drone_count)
+
+            video_sec = round(frame_idx / src_fps, 2)
+            timeline_rows.append(
+                {
+                    "Video_Time_s": video_sec,
+                    "Active_Drones": drone_count,
+                    "Latency_ms": round(lat_ms, 1),
+                }
+            )
+
             # Log Stealth Burst Alert entries when UAVs are detected or threat level shifts
             threat_label, _, _ = classify_swarm_threat(drone_count)
-            video_sec = frame_idx / src_fps
             if drone_count > 0 or (last_logged_tier is not None and last_logged_tier != threat_label):
                 if drone_count >= 3 or last_logged_tier != threat_label or processed_count % 5 == 0:
                     alert_log.append(
                         {
                             "UTC_Timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-                            "Video_Time_s": round(video_sec, 2),
+                            "Video_Time_s": video_sec,
                             "Frame": frame_idx,
                             "Active_Drones": drone_count,
                             "Track_IDs": ", ".join(id_strings) if id_strings else "—",
@@ -542,7 +668,7 @@ def process_video_stream(
             # Update UI telemetry & live preview
             render_threat_banner(banner_ph, drone_count)
             frame_ph.image(
-                cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
+                annotated_rgb,
                 channels="RGB",
                 use_container_width=True,
             )
@@ -564,9 +690,44 @@ def process_video_stream(
         progress_bar.empty()
 
     playable_mp4 = transcode_to_h264(raw_mp4, final_mp4)
+    video_bytes = playable_mp4.read_bytes()
     avg_lat_final = float(np.mean(latencies)) if latencies else 0.0
     eff_fps_final = 1000.0 / avg_lat_final if avg_lat_final > 0 else 0.0
-    return playable_mp4, peak_swarm, avg_lat_final, eff_fps_final, alert_log
+    return video_bytes, peak_swarm, avg_lat_final, eff_fps_final, alert_log, peak_frame_rgb, timeline_rows
+
+
+def run_single_image_inference(
+    frame_bgr: np.ndarray,
+    session: ort.InferenceSession,
+    input_name: str,
+    img_size: int,
+    conf_thresh: float,
+    iou_thresh: float,
+    tiled_scan: bool = False,
+) -> tuple[np.ndarray, int, float, float, dict]:
+    """Run detection on one image and return annotated RGB, count, latency, fps, and log entry."""
+    detections, lat_ms = detect_drones(
+        session, input_name, img_size, frame_bgr, conf_thresh, iou_thresh, tiled_scan=tiled_scan
+    )
+    box_ann, lbl_ann, _ = build_annotators()
+    annotated_bgr, id_strings = annotate_tracked_frame(
+        frame_bgr, detections, box_ann, lbl_ann
+    )
+    drone_count = len(detections)
+    eff_fps = 1000.0 / lat_ms if lat_ms > 0 else 0.0
+    annotated_bgr = draw_hud_overlay(annotated_bgr, drone_count, lat_ms, eff_fps)
+    annotated_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
+    threat_label, _, _ = classify_swarm_threat(drone_count)
+    log_entry = {
+        "UTC_Timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+        "Video_Time_s": 0.0,
+        "Frame": 0,
+        "Active_Drones": drone_count,
+        "Track_IDs": ", ".join(id_strings) if id_strings else "—",
+        "Threat_Status": threat_label,
+        "Latency_ms": round(lat_ms, 1),
+    }
+    return annotated_rgb, drone_count, lat_ms, eff_fps, log_entry
 
 
 # ---------------------------------------------------------------------------
@@ -593,7 +754,7 @@ def main() -> None:
             ["Built-in Demo Mode", "Video Upload", "Image Upload"],
             index=0,
         )
-        conf_thresh = st.slider("Confidence Threshold", 0.10, 0.90, 0.30, 0.05)
+        conf_thresh = st.slider("Confidence Threshold", 0.10, 0.90, 0.25, 0.05)
         iou_thresh = st.slider("NMS IoU Threshold", 0.20, 0.85, 0.45, 0.05)
         frame_skip = st.slider(
             "Video Frame-Skip (CPU Speedup)",
@@ -602,19 +763,34 @@ def main() -> None:
             value=2,
             help="Process every Nth frame for faster CPU throughput.",
         )
+        tiled_scan = st.checkbox(
+            "Small-Drone Tiled Scan (High Recall)",
+            value=False,
+            help="Splits each frame into 2x2 overlapping tiles to catch distant/small drones (~4x slower on CPU).",
+        )
         st.divider()
         st.markdown(f"**ONNX Input:** `{img_size}×{img_size}` FP32/INT8")
         st.markdown("**Execution Provider:** `CPUExecutionProvider`")
-        if st.button("Clear Stealth Alert Log"):
+        if st.button("Clear Telemetry & Logs"):
             st.session_state["alert_log"] = []
             st.session_state["peak_swarm"] = 0
+            st.session_state["last_video_bytes"] = None
+            st.session_state["last_video_name"] = None
+            st.session_state["last_timeline"] = []
+            st.session_state["peak_frame_rgb"] = None
 
-    if "alert_log" not in st.session_state:
-        st.session_state["alert_log"] = []
-    if "peak_swarm" not in st.session_state:
-        st.session_state["peak_swarm"] = 0
+    for key, default in (
+        ("alert_log", []),
+        ("peak_swarm", 0),
+        ("last_video_bytes", None),
+        ("last_video_name", None),
+        ("last_timeline", []),
+        ("peak_frame_rgb", None),
+    ):
+        if key not in st.session_state:
+            st.session_state[key] = default
 
-    # --- Layout: Threat Banner + Feed (Left) | Telemetry Panel (Right) ---
+    # --- Layout: Threat Banner + Feed (Left) | Visual Telemetry Panel (Right) ---
     banner_ph = st.empty()
     render_threat_banner(banner_ph, 0)
 
@@ -635,27 +811,97 @@ def main() -> None:
         telemetry_phs["size"].metric("Model Size", f"{model_mb:.2f} MB")
         telemetry_phs["peak"].metric("Peak Swarm Count", f"{st.session_state['peak_swarm']}")
 
-        st.markdown("**Stealth Burst Alert Log**")
-        log_ph = st.empty()
-        csv_ph = st.empty()
+        st.markdown("**Swarm Activity Timeline**")
+        chart_ph = st.empty()
+        snapshot_ph = st.empty()
+        raw_log_ph = st.empty()
 
-    def refresh_alert_log_ui() -> None:
-        records = st.session_state["alert_log"]
-        if records:
-            df = pd.DataFrame(records)
-            log_ph.dataframe(df.tail(12), use_container_width=True, hide_index=True)
-            csv_ph.download_button(
-                "Download Alert Log (CSV)",
-                data=df.to_csv(index=False).encode("utf-8"),
-                file_name="stealth_burst_alert_log.csv",
-                mime="text/csv",
+    def refresh_visual_telemetry() -> None:
+        timeline = st.session_state["last_timeline"]
+        if timeline:
+            t_df = pd.DataFrame(timeline).set_index("Video_Time_s")
+            chart_ph.area_chart(t_df[["Active_Drones"]], height=170, use_container_width=True)
+        else:
+            chart_ph.caption("Run a video or demo clip to plot live drone counts over time.")
+
+        peak_img = st.session_state["peak_frame_rgb"]
+        if peak_img is not None:
+            snapshot_ph.image(
+                peak_img,
+                caption=f"Peak Swarm Frame ({st.session_state['peak_swarm']} UAVs)",
                 use_container_width=True,
             )
-        else:
-            log_ph.info("No detections logged yet. Run a test below.")
+
+        records = st.session_state["alert_log"]
+        with raw_log_ph.expander("Raw Stealth Burst Log & CSV Export", expanded=False):
+            if records:
+                df = pd.DataFrame(records)
+                st.dataframe(df.tail(20), use_container_width=True, hide_index=True)
+                st.download_button(
+                    "Download Alert Log (CSV)",
+                    data=df.to_csv(index=False).encode("utf-8"),
+                    file_name="stealth_burst_alert_log.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+            else:
+                st.info("No detections logged yet.")
 
     with col_feed:
         frame_ph = st.empty()
+
+        def handle_video_run(video_source: Path, download_name: str, skip_n: int) -> None:
+            video_bytes, peak, avg_lat, eff_fps, new_logs, peak_rgb, timeline = process_video_stream(
+                video_source,
+                session,
+                input_name,
+                img_size,
+                conf_thresh,
+                iou_thresh,
+                frame_skip=skip_n,
+                banner_ph=banner_ph,
+                frame_ph=frame_ph,
+                telemetry_phs=telemetry_phs,
+                model_mb=model_mb,
+                tiled_scan=tiled_scan,
+            )
+            frame_ph.empty()
+            st.session_state["peak_swarm"] = max(st.session_state["peak_swarm"], peak)
+            st.session_state["alert_log"].extend(new_logs)
+            st.session_state["last_video_bytes"] = video_bytes
+            st.session_state["last_video_name"] = download_name
+            st.session_state["last_timeline"] = timeline
+            if peak_rgb is not None:
+                st.session_state["peak_frame_rgb"] = peak_rgb
+            render_threat_banner(banner_ph, peak)
+            st.success(
+                f"Annotated playback ready — Peak Swarm: {peak} UAVs | "
+                f"Avg CPU: {avg_lat:.1f} ms/frame ({eff_fps:.1f} FPS)"
+            )
+
+        def handle_image_run(frame_bgr: np.ndarray, download_name: str) -> None:
+            annotated_rgb, drone_count, lat_ms, eff_fps, log_entry = run_single_image_inference(
+                frame_bgr, session, input_name, img_size, conf_thresh, iou_thresh, tiled_scan=tiled_scan
+            )
+            st.session_state["peak_swarm"] = max(st.session_state["peak_swarm"], drone_count)
+            st.session_state["alert_log"].append(log_entry)
+            st.session_state["peak_frame_rgb"] = annotated_rgb
+
+            render_threat_banner(banner_ph, drone_count)
+            frame_ph.image(annotated_rgb, channels="RGB", use_container_width=True)
+            telemetry_phs["latency"].metric("CPU Latency", f"{lat_ms:.1f} ms")
+            telemetry_phs["fps"].metric("Effective FPS", f"{eff_fps:.1f}")
+            telemetry_phs["peak"].metric("Peak Swarm Count", f"{st.session_state['peak_swarm']}")
+
+            annotated_bgr = cv2.cvtColor(annotated_rgb, cv2.COLOR_RGB2BGR)
+            ok, buf = cv2.imencode(".png", annotated_bgr)
+            if ok:
+                st.download_button(
+                    "Download Annotated Image (.png)",
+                    data=buf.tobytes(),
+                    file_name=download_name,
+                    mime="image/png",
+                )
 
         # ---------------- MODE 1: BUILT-IN DEMO ----------------
         if input_mode == "Built-in Demo Mode":
@@ -670,66 +916,20 @@ def main() -> None:
                     with st.spinner("Preparing demo swarm clip..."):
                         tmp_demo = Path(tempfile.gettempdir()) / "builtin_drone_swarm_demo.mp4"
                         build_demo_swarm_video(tmp_demo)
-
-                    out_mp4, peak, avg_lat, eff_fps, new_logs = process_video_stream(
-                        tmp_demo,
-                        session,
-                        input_name,
-                        img_size,
-                        conf_thresh,
-                        iou_thresh,
-                        frame_skip=1,
-                        banner_ph=banner_ph,
-                        frame_ph=frame_ph,
-                        telemetry_phs=telemetry_phs,
-                        model_mb=model_mb,
-                    )
-                    st.session_state["peak_swarm"] = max(st.session_state["peak_swarm"], peak)
-                    st.session_state["alert_log"].extend(new_logs)
-                    st.success(f"Demo complete — Avg CPU: {avg_lat:.1f} ms/frame ({eff_fps:.1f} FPS)")
-                    st.video(str(out_mp4))
-                    st.download_button(
-                        "Download Annotated Demo Video (.mp4)",
-                        data=out_mp4.read_bytes(),
-                        file_name="demo_swarm_annotated.mp4",
-                        mime="video/mp4",
-                    )
+                    handle_video_run(tmp_demo, "demo_swarm_annotated.mp4", skip_n=1)
                 else:
                     with st.spinner("Loading demo UAV image..."):
                         demo_bgr, _ = fetch_demo_uav_assets()
-                    detections, lat_ms = detect_drones(
-                        session, input_name, img_size, demo_bgr, conf_thresh, iou_thresh
-                    )
-                    box_ann, lbl_ann, _ = build_annotators()
-                    annotated, id_strings = annotate_tracked_frame(
-                        demo_bgr, detections, box_ann, lbl_ann
-                    )
-                    drone_count = len(detections)
-                    eff_fps = 1000.0 / lat_ms if lat_ms > 0 else 0.0
-                    annotated = draw_hud_overlay(annotated, drone_count, lat_ms, eff_fps)
+                    handle_image_run(demo_bgr, "demo_uav_annotated.png")
 
-                    st.session_state["peak_swarm"] = max(st.session_state["peak_swarm"], drone_count)
-                    threat_label, _, _ = classify_swarm_threat(drone_count)
-                    st.session_state["alert_log"].append(
-                        {
-                            "UTC_Timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-                            "Video_Time_s": 0.0,
-                            "Frame": 0,
-                            "Active_Drones": drone_count,
-                            "Track_IDs": ", ".join(id_strings) if id_strings else "—",
-                            "Threat_Status": threat_label,
-                            "Latency_ms": round(lat_ms, 1),
-                        }
-                    )
-                    render_threat_banner(banner_ph, drone_count)
-                    frame_ph.image(
-                        cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
-                        channels="RGB",
-                        use_container_width=True,
-                    )
-                    telemetry_phs["latency"].metric("CPU Latency", f"{lat_ms:.1f} ms")
-                    telemetry_phs["fps"].metric("Effective FPS", f"{eff_fps:.1f}")
-                    telemetry_phs["peak"].metric("Peak Swarm Count", f"{st.session_state['peak_swarm']}")
+            if demo_type == "Swarm Video Clip (4 UAVs)" and st.session_state["last_video_bytes"]:
+                st.video(st.session_state["last_video_bytes"], format="video/mp4")
+                st.download_button(
+                    "Download Annotated Video (.mp4)",
+                    data=st.session_state["last_video_bytes"],
+                    file_name=st.session_state["last_video_name"] or "demo_swarm_annotated.mp4",
+                    mime="video/mp4",
+                )
 
         # ---------------- MODE 2: VIDEO UPLOAD ----------------
         elif input_mode == "Video Upload":
@@ -745,29 +945,20 @@ def main() -> None:
                     input_vid_path = Path(tmp_in.name)
 
                 if st.button("Analyze Video & Track Swarm", type="primary"):
-                    out_mp4, peak, avg_lat, eff_fps, new_logs = process_video_stream(
+                    handle_video_run(
                         input_vid_path,
-                        session,
-                        input_name,
-                        img_size,
-                        conf_thresh,
-                        iou_thresh,
-                        frame_skip=frame_skip,
-                        banner_ph=banner_ph,
-                        frame_ph=frame_ph,
-                        telemetry_phs=telemetry_phs,
-                        model_mb=model_mb,
+                        f"annotated_{Path(uploaded_vid.name).stem}.mp4",
+                        skip_n=frame_skip,
                     )
-                    st.session_state["peak_swarm"] = max(st.session_state["peak_swarm"], peak)
-                    st.session_state["alert_log"].extend(new_logs)
-                    st.success(f"Video processed — Avg CPU: {avg_lat:.1f} ms/frame ({eff_fps:.1f} FPS)")
-                    st.video(str(out_mp4))
-                    st.download_button(
-                        "Download Annotated Video (.mp4)",
-                        data=out_mp4.read_bytes(),
-                        file_name=f"annotated_{Path(uploaded_vid.name).stem}.mp4",
-                        mime="video/mp4",
-                    )
+
+            if st.session_state["last_video_bytes"]:
+                st.video(st.session_state["last_video_bytes"], format="video/mp4")
+                st.download_button(
+                    "Download Annotated Video (.mp4)",
+                    data=st.session_state["last_video_bytes"],
+                    file_name=st.session_state["last_video_name"] or "annotated_swarm.mp4",
+                    mime="video/mp4",
+                )
 
         # ---------------- MODE 3: IMAGE UPLOAD ----------------
         else:
@@ -779,50 +970,9 @@ def main() -> None:
             if uploaded_img is not None:
                 pil_img = Image.open(uploaded_img).convert("RGB")
                 frame_bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+                handle_image_run(frame_bgr, f"annotated_{Path(uploaded_img.name).stem}.png")
 
-                detections, lat_ms = detect_drones(
-                    session, input_name, img_size, frame_bgr, conf_thresh, iou_thresh
-                )
-                box_ann, lbl_ann, _ = build_annotators()
-                annotated, id_strings = annotate_tracked_frame(
-                    frame_bgr, detections, box_ann, lbl_ann
-                )
-                drone_count = len(detections)
-                eff_fps = 1000.0 / lat_ms if lat_ms > 0 else 0.0
-                annotated = draw_hud_overlay(annotated, drone_count, lat_ms, eff_fps)
-
-                st.session_state["peak_swarm"] = max(st.session_state["peak_swarm"], drone_count)
-                threat_label, _, _ = classify_swarm_threat(drone_count)
-                st.session_state["alert_log"].append(
-                    {
-                        "UTC_Timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-                        "Video_Time_s": 0.0,
-                        "Frame": 0,
-                        "Active_Drones": drone_count,
-                        "Track_IDs": ", ".join(id_strings) if id_strings else "—",
-                        "Threat_Status": threat_label,
-                        "Latency_ms": round(lat_ms, 1),
-                    }
-                )
-
-                render_threat_banner(banner_ph, drone_count)
-                annotated_rgb = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
-                frame_ph.image(annotated_rgb, channels="RGB", use_container_width=True)
-
-                telemetry_phs["latency"].metric("CPU Latency", f"{lat_ms:.1f} ms")
-                telemetry_phs["fps"].metric("Effective FPS", f"{eff_fps:.1f}")
-                telemetry_phs["peak"].metric("Peak Swarm Count", f"{st.session_state['peak_swarm']}")
-
-                ok, buf = cv2.imencode(".png", annotated)
-                if ok:
-                    st.download_button(
-                        "Download Annotated Image (.png)",
-                        data=buf.tobytes(),
-                        file_name=f"annotated_{Path(uploaded_img.name).stem}.png",
-                        mime="image/png",
-                    )
-
-    refresh_alert_log_ui()
+    refresh_visual_telemetry()
 
 
 if __name__ == "__main__":
