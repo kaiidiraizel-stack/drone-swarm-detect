@@ -54,7 +54,7 @@ drone-swarm-detector/
 
 1. Clone your repository and make sure `drone_swarm_nano.onnx` is in the project root:
    ```bash
-   git clone <your-repo-url>
+   git clone https://github.com/kaiidiraizel-stack/drone-swarm-detect.git
    cd drone-swarm-detector
    ```
 2. Install Python dependencies:
